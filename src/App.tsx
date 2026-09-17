@@ -4531,7 +4531,7 @@ WICHTIGSTE GEBOTE FÜR DIE ERSTELLUNG:
                           </button>
                         )}
 
-                        {user?.email === 'google@diedigitaleelite.de' && (
+                        {(user?.email === 'google@diedigitaleelite.de' || user?.email === 'team@diedigitaleelite.de') && (
                           <div className="pt-8 mt-8 border-t border-black/10">
                             <button 
                               onClick={() => {

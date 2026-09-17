@@ -39,6 +39,7 @@ service cloud.firestore {
     function isAdmin() {
       return isSignedIn() && (
         request.auth.token.email == 'google@diedigitaleelite.de' ||
+        request.auth.token.email == 'team@diedigitaleelite.de' ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -101,14 +102,14 @@ service cloud.firestore {
       allow get: if isOwner(userId) || isAdmin();
       allow create: if isOwner(userId) && isValidResult(incoming(), userId);
       allow update: if isOwner(userId) || isAdmin();
-      allow delete: if isOwner(userId);
+      allow delete: if isOwner(userId) || isAdmin();
     }
 
     // Hairstyle Sketches (Styling Studio)
     match /users/{userId}/sketches/{sketchId} {
       allow list, get: if isOwner(userId) || isAdmin() || (get(/databases/$(database)/documents/users/$(userId)).data.email == 'test51@test.de');
       allow create, update: if isOwner(userId) && isValidSketch(incoming(), userId);
-      allow delete: if isOwner(userId);
+      allow delete: if isOwner(userId) || isAdmin();
     }
 
     // User Studio Drafts
@@ -143,6 +144,7 @@ service cloud.firestore {
       allow create: if isValidId(usageId) && isValidUsage(incoming());
       allow update: if isValidId(usageId) && isValidUsage(incoming()) && 
                     incoming().diff(existing()).affectedKeys().hasOnly(['count', 'lastUsed', 'isUser', 'updatedAt']);
+      allow delete: if isOwner(usageId) || isAdmin();
     }
 
     // Support Tickets
