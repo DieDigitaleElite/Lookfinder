@@ -441,6 +441,35 @@ app.post("/api/create-checkout-session", async (req, res) => {
   }
 });
 
+app.get("/api/verify-checkout-session", async (req, res) => {
+  try {
+    const sessionId = req.query.session_id as string;
+    if (!sessionId || sessionId === "{CHECKOUT_SESSION_ID}" || typeof sessionId !== "string") {
+      return res.status(400).json({ verified: false, error: "Ungültige oder fehlende Session-ID" });
+    }
+
+    const stripeClient = getStripe();
+    const session = await stripeClient.checkout.sessions.retrieve(sessionId);
+
+    // In Stripe: payment_status is 'paid' for successful charges.
+    // For subscriptions or trials, status may be 'complete'
+    const isPaid = session.payment_status === "paid" || session.status === "complete";
+
+    return res.json({
+      verified: isPaid,
+      status: session.status,
+      payment_status: session.payment_status,
+      plan: session.metadata?.plan || (session.subscription ? 'monthly' : 'single'),
+      userId: session.metadata?.userId || session.client_reference_id || null,
+      customerEmail: session.customer_details?.email || null,
+      sessionId: session.id,
+    });
+  } catch (error: any) {
+    console.error("Error verifying checkout session:", error);
+    return res.status(500).json({ verified: false, error: error.message });
+  }
+});
+
 app.post("/api/webhook/stripe", async (req, res) => {
   const stripeClient = getStripe();
   const endpointSecret = process.env.STRIPE_WEBHOOK_SECRET;

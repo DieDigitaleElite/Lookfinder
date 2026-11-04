@@ -98,6 +98,33 @@ import {
   OperationType
 } from './firebase';
 
+// Helper to safely verify guest paid status without false positives
+function checkInitialGuestPaid(): boolean {
+  if (typeof window === 'undefined') return false;
+  const isPaidStr = localStorage.getItem('frisurenai_guest_is_paid');
+  if (isPaidStr !== 'true') return false;
+  
+  const guestPlan = localStorage.getItem('frisurenai_guest_plan') || 'single';
+  const paidAtStr = localStorage.getItem('frisurenai_guest_paid_at');
+  if (!paidAtStr) return true;
+  
+  const paidAt = parseInt(paidAtStr, 10);
+  if (isNaN(paidAt)) return true;
+  
+  const now = Date.now();
+  let durationMs = 24 * 60 * 60 * 1000; // 24 hours for Tagespass (single)
+  if (guestPlan === 'monthly' || guestPlan === 'upsell') durationMs = 30 * 24 * 60 * 60 * 1000;
+  if (guestPlan === 'yearly') durationMs = 365 * 24 * 60 * 60 * 1000;
+  
+  if (now - paidAt > durationMs) {
+    localStorage.removeItem('frisurenai_guest_is_paid');
+    localStorage.removeItem('frisurenai_guest_plan');
+    localStorage.removeItem('frisurenai_guest_paid_at');
+    return false;
+  }
+  return true;
+}
+
 export default function App() {
   const [image, setImage] = useState<string | null>(() => localStorage.getItem('frisurenai_pending_image'));
   const [hdImage, setHdImage] = useState<string | null>(() => localStorage.getItem('frisurenai_pending_hd_image'));
@@ -146,26 +173,16 @@ export default function App() {
   const [isFullscreenImageOpen, setIsFullscreenImageOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [generationProgress, setGenerationProgress] = useState(0);
-  const [isPremium, setIsPremium] = useState(() => {
-    // Initialize from localStorage if payment success is pending
-    const params = new URLSearchParams(window.location.search);
-    const plan = params.get('plan');
-    const pendingPlan = localStorage.getItem('frisurenai_pending_plan');
-    const effectivePlan = plan || pendingPlan;
-    if (effectivePlan === 'studio-single') return false;
-    const isSuccess = params.get('payment') === 'success';
-    return (isSuccess && plan !== 'studio-single') || (pendingPlan !== null && pendingPlan !== 'studio-single');
+  const [isPremium, setIsPremium] = useState<boolean>(() => {
+    // Only initialize as premium if guest has an active, verified, unexpired paid pass.
+    // NEVER grant premium merely from an uncompleted checkout attempt or pending_plan!
+    return checkInitialGuestPaid();
   });
   const [userPlan, setUserPlan] = useState<string | null>(() => {
-    const params = new URLSearchParams(window.location.search);
-    const urlPlan = params.get('plan');
-    if (urlPlan) {
-      if (urlPlan === 'studio-single') return null;
-      return urlPlan === 'upsell' ? 'monthly' : urlPlan;
+    if (checkInitialGuestPaid()) {
+      return localStorage.getItem('frisurenai_guest_plan') || 'single';
     }
-    const pendingPlan = localStorage.getItem('frisurenai_pending_plan');
-    if (pendingPlan === 'studio-single') return null;
-    return pendingPlan;
+    return null;
   });
   const [premiumExpiresAt, setPremiumExpiresAt] = useState<any>(null);
   const [isCheckingOut, setIsCheckingOut] = useState(false);
@@ -319,30 +336,7 @@ export default function App() {
     return pending ? parseInt(pending) : 0;
   });
   const studioCreditsRef = useRef(studioCredits);
-  const checkGuestPaidActive = (): boolean => {
-    const isPaidStr = localStorage.getItem('frisurenai_guest_is_paid');
-    if (isPaidStr !== 'true') return false;
-    
-    const guestPlan = localStorage.getItem('frisurenai_guest_plan') || 'single';
-    const paidAtStr = localStorage.getItem('frisurenai_guest_paid_at');
-    if (!paidAtStr) return true;
-    
-    const paidAt = parseInt(paidAtStr, 10);
-    if (isNaN(paidAt)) return true;
-    
-    const now = Date.now();
-    let durationMs = 24 * 60 * 60 * 1000; // 24 hours for Tagespass (single)
-    if (guestPlan === 'monthly' || guestPlan === 'upsell') durationMs = 30 * 24 * 60 * 60 * 1000;
-    if (guestPlan === 'yearly') durationMs = 365 * 24 * 60 * 60 * 1000;
-    
-    if (now - paidAt > durationMs) {
-      localStorage.removeItem('frisurenai_guest_is_paid');
-      localStorage.removeItem('frisurenai_guest_plan');
-      localStorage.removeItem('frisurenai_guest_paid_at');
-      return false;
-    }
-    return true;
-  };
+  const checkGuestPaidActive = (): boolean => checkInitialGuestPaid();
 
   const isPaid = isPremium || checkGuestPaidActive();
   const isPro = (isPremium && (userPlan === 'monthly' || userPlan === 'yearly' || userPlan === 'upsell'));
@@ -1413,11 +1407,9 @@ export default function App() {
       }
     });
 
-    // Check for payment success in URL or pending restoration
+    // Check for payment status in URL
     const params = new URLSearchParams(window.location.search);
-    const isPaymentSuccess = params.get('payment') === 'success';
-    const pendingPlan = localStorage.getItem('frisurenai_pending_plan');
-    const hasPendingData = localStorage.getItem('frisurenai_pending_results') !== null;
+    const paymentParam = params.get('payment');
 
     // Restore pending results and images from localStorage for guest / unauthenticated users
     const savedResultsStr = localStorage.getItem('frisurenai_pending_results');
@@ -1434,84 +1426,142 @@ export default function App() {
     const savedHd = localStorage.getItem('frisurenai_pending_hd_image');
     if (savedHd && !hdImage) setHdImage(savedHd);
 
-    if (isPaymentSuccess || (hasPendingData && pendingPlan)) {
-      const plan = params.get('plan') || pendingPlan || 'single';
-      const uid = params.get('uid') || localStorage.getItem('frisurenai_pending_uid');
-      const sessionId = params.get('session_id') || localStorage.getItem('frisurenai_pending_session_id');
-      
-      const selectionSaved = localStorage.getItem('frisurenai_pending_studio_selection');
-      if (selectionSaved) {
-        console.log("Found pending studio selection on mount - showing immediate loader");
-        if (results.length === 0) {
-          setDashboardTab('studio');
-        } else {
-          setDashboardTab('overview');
-        }
-        setIsAutoGeneratingFromStripe(true);
-      }
-      
-      if (isPaymentSuccess) {
-        console.log("Payment success detected in URL. Plan:", plan, "UID:", uid, "SessionId:", sessionId);
-        isPaymentProcessingRef.current = true;
-        setPendingPayment({ plan, uid, sessionId });
+    if (paymentParam === 'cancel') {
+      console.log("Stripe checkout cancelled by user.");
+      localStorage.removeItem('frisurenai_pending_plan');
+      localStorage.removeItem('frisurenai_pending_session_id');
+      localStorage.removeItem('frisurenai_pending_uid');
+      localStorage.removeItem('frisurenai_pending_studio_selection');
+      isPaymentProcessingRef.current = false;
+      setIsAutoGeneratingFromStripe(false);
+      setPendingPayment(null);
 
-        // Store guest paid state so post-payment registration transfers everything to user account
-        if (plan !== 'studio-single') {
-          localStorage.setItem('frisurenai_guest_is_paid', 'true');
-          localStorage.setItem('frisurenai_guest_plan', plan);
-          localStorage.setItem('frisurenai_guest_paid_at', Date.now().toString());
-        } else {
-          localStorage.removeItem('frisurenai_guest_is_paid');
-        }
+      setAuthMessage({ 
+        type: 'info', 
+        text: "Der Bezahlvorgang wurde abgebrochen. Deine Frisuren-Vorschläge und dein Foto bleiben für dich erhalten." 
+      });
+      setTimeout(() => setAuthMessage(null), 6000);
 
-        // Track Purchase Event
-        ReactGA.event('purchase', {
-          transaction_id: sessionId || `trans_${Date.now()}_${uid || 'anon'}`,
-          value: plan === 'yearly' ? 39.99 : plan === 'monthly' ? 14.99 : plan === 'studio-single' ? 1.49 : 6.99,
-          currency: 'EUR',
-          items: [{ item_id: plan, item_name: `Frisuren AI ${plan}` }]
+      window.history.replaceState({}, document.title, window.location.pathname);
+    } else if (paymentParam === 'success') {
+      const sessionId = params.get('session_id');
+      const urlPlan = params.get('plan') || localStorage.getItem('frisurenai_pending_plan') || 'single';
+      const urlUid = params.get('uid') || localStorage.getItem('frisurenai_pending_uid');
+
+      if (!sessionId || sessionId === '{CHECKOUT_SESSION_ID}') {
+        console.warn("Payment success returned without valid session_id.");
+        setAuthMessage({ 
+          type: 'error', 
+          text: "Zahlungssitzung ungültig oder nicht gefunden. Bitte wende dich an unseren Support." 
         });
-
-        // Save plan/uid to localStorage in case of reloads during login
-        localStorage.setItem('frisurenai_pending_plan', plan);
-        if (sessionId) {
-          localStorage.setItem('frisurenai_pending_session_id', sessionId);
-        }
-        if (plan === 'studio-single') {
-          localStorage.setItem('frisurenai_pending_studio_credits', '1');
-        }
-        if (uid) localStorage.setItem('frisurenai_pending_uid', uid);
-      } else if (pendingPlan && !pendingPayment) {
-        // Restore pending payment state from localStorage if URL params are gone
-        console.log("Restoring pending payment state from localStorage. Plan:", plan, "UID:", uid, "SessionId:", sessionId);
+        setTimeout(() => setAuthMessage(null), 6000);
+        localStorage.removeItem('frisurenai_pending_plan');
+        window.history.replaceState({}, document.title, window.location.pathname);
+      } else {
         isPaymentProcessingRef.current = true;
-        setPendingPayment({ plan, uid, sessionId });
+        setAuthMessage({ type: 'info', text: "Zahlung wird verifiziert... ✨" });
+
+        // Verify with Stripe server-side
+        fetch(`/api/verify-checkout-session?session_id=${encodeURIComponent(sessionId)}`)
+          .then(async res => {
+            if (!res.ok) {
+              const errData = await res.json().catch(() => ({}));
+              throw new Error(errData.error || "Fehler bei der Verifizierung");
+            }
+            return res.json();
+          })
+          .then(data => {
+            if (data.verified) {
+              console.log("Stripe payment confirmed & verified:", data);
+              const confirmedPlan = data.plan || urlPlan;
+              const confirmedUid = data.userId || urlUid;
+
+              // Check if auto-generating in Styling Studio
+              const selectionSaved = localStorage.getItem('frisurenai_pending_studio_selection');
+              if (selectionSaved) {
+                console.log("Pending studio selection found - showing auto-generation loader");
+                if (results.length === 0) {
+                  setDashboardTab('studio');
+                } else {
+                  setDashboardTab('overview');
+                }
+                setIsAutoGeneratingFromStripe(true);
+              }
+
+              // Store guest paid state so post-payment registration transfers everything
+              if (confirmedPlan !== 'studio-single') {
+                localStorage.setItem('frisurenai_guest_is_paid', 'true');
+                localStorage.setItem('frisurenai_guest_plan', confirmedPlan);
+                localStorage.setItem('frisurenai_guest_paid_at', Date.now().toString());
+                setIsPremium(true);
+                setUserPlan(confirmedPlan as any);
+              } else {
+                localStorage.removeItem('frisurenai_guest_is_paid');
+                localStorage.setItem('frisurenai_pending_studio_credits', '1');
+              }
+
+              // Track Purchase Event
+              ReactGA.event('purchase', {
+                transaction_id: sessionId,
+                value: confirmedPlan === 'yearly' ? 39.99 : confirmedPlan === 'monthly' ? 14.99 : confirmedPlan === 'studio-single' ? 1.49 : 6.99,
+                currency: 'EUR',
+                items: [{ item_id: confirmedPlan, item_name: `Frisuren AI ${confirmedPlan}` }]
+              });
+
+              // Trigger celebration confetti
+              confetti({
+                particleCount: 150,
+                spread: 70,
+                origin: { y: 0.6 },
+                colors: ['#FF9EBE', '#1a1a1a', '#ffffff']
+              });
+
+              let successMsg = "Zahlung erfolgreich! Dein Premium-Zugang ist jetzt aktiv.";
+              if (confirmedPlan === 'single') successMsg = "Erfolg! Deine 8 zusätzlichen Styles wurden freigeschaltet.";
+              if (confirmedPlan === 'studio-single') successMsg = "Erfolg! Dein Einzel-Look im Styling Studio wurde freigeschaltet.";
+              if (confirmedPlan === 'monthly' || confirmedPlan === 'yearly') successMsg = "Willkommen bei Frisuren.ai Pro! Du hast jetzt unbegrenzten Zugriff.";
+
+              setAuthMessage({ type: 'success', text: successMsg });
+              setTimeout(() => setAuthMessage(null), 6000);
+
+              // Set pending payment for Firestore sync
+              setPendingPayment({ plan: confirmedPlan, uid: confirmedUid, sessionId });
+            } else {
+              console.warn("Stripe session was NOT verified as paid:", data);
+              isPaymentProcessingRef.current = false;
+              setIsAutoGeneratingFromStripe(false);
+              localStorage.removeItem('frisurenai_pending_plan');
+              localStorage.removeItem('frisurenai_pending_studio_selection');
+              setAuthMessage({ 
+                type: 'error', 
+                text: "Die Zahlung wurde nicht abgeschlossen oder ist fehlgeschlagen." 
+              });
+              setTimeout(() => setAuthMessage(null), 6000);
+            }
+          })
+          .catch(err => {
+            console.error("Verification failed:", err);
+            isPaymentProcessingRef.current = false;
+            setIsAutoGeneratingFromStripe(false);
+            setAuthMessage({ 
+              type: 'error', 
+              text: "Zahlung konnte nicht verifiziert werden. Bitte kontaktiere unseren Support." 
+            });
+            setTimeout(() => setAuthMessage(null), 6000);
+          })
+          .finally(() => {
+            window.history.replaceState({}, document.title, window.location.pathname);
+          });
       }
-      
-      // Set local state immediately for better UX
-      if (plan && plan !== 'studio-single') {
-        setIsPremium(true);
-        setUserPlan(plan as any);
-      }
-      
-      if (isPaymentSuccess) {
-        let message = "Zahlung erfolgreich! Dein Premium-Zugang ist jetzt aktiv.";
-        if (plan === 'single') message = "Erfolg! Deine 8 zusätzlichen Styles wurden freigeschaltet.";
-        if (plan === 'studio-single') message = "Erfolg! Dein Einzel-Look im Styling Studio wurde freigeschaltet.";
-        if (plan === 'monthly' || plan === 'yearly') message = "Willkommen bei Frisuren.ai Pro! Du hast jetzt unbegrenzten Zugriff.";
-        
-        setAuthMessage({ type: 'success', text: message });
-        
-        confetti({
-          particleCount: 150,
-          spread: 70,
-          origin: { y: 0.6 },
-          colors: ['#FF9EBE', '#1a1a1a', '#ffffff']
-        });
-      }
-    } else if (hasPendingData && !pendingPayment && !user) {
-      // Just show a generic reminder if they have unsaved results but didn't just pay
-      // This avoids showing "Payment successful" to every anonymous user on reload
+    } else {
+      // Normal visit or user clicked browser "Back" from Stripe without completing checkout
+      // Clean up any unverified checkout intent from localStorage so rights are never granted falsely
+      localStorage.removeItem('frisurenai_pending_plan');
+      localStorage.removeItem('frisurenai_pending_session_id');
+      localStorage.removeItem('frisurenai_pending_uid');
+      isPaymentProcessingRef.current = false;
+      setIsAutoGeneratingFromStripe(false);
+      setPendingPayment(null);
     }
 
     return () => {
