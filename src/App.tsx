@@ -5142,7 +5142,7 @@ WICHTIGSTE GEBOTE FÜR DIE ERSTELLUNG:
                         <h3 className="text-xl font-black uppercase tracking-widest text-brand-primary/40">Weitere Simulation</h3>
                       </div>
                     )}
-                    <div onClick={(e) => e.stopPropagation()} className="bg-white rounded-[3rem] overflow-hidden border border-black/5 shadow-inner">
+                    <div onClick={(e) => e.stopPropagation()} className="bg-white rounded-[3rem] overflow-clip border border-black/5 shadow-inner">
                       <StylingStudio 
                         image={image}
                         onTryOn={handleStudioTryOn}
@@ -5460,7 +5460,7 @@ WICHTIGSTE GEBOTE FÜR DIE ERSTELLUNG:
                   <h3 className="text-xl font-black uppercase tracking-widest text-brand-primary/40">Weitere Simulation</h3>
                 </div>
               )}
-              <div onClick={(e) => e.stopPropagation()} className="bg-white rounded-[3rem] overflow-hidden border border-black/5 shadow-inner">
+              <div onClick={(e) => e.stopPropagation()} className="bg-white rounded-[3rem] overflow-clip border border-black/5 shadow-inner">
                 <StylingStudio 
                   image={image}
                   onTryOn={handleStudioTryOn}
@@ -6630,7 +6630,7 @@ WICHTIGSTE GEBOTE FÜR DIE ERSTELLUNG:
                               </div>
                             )}
 
-                            <div onClick={(e) => e.stopPropagation()} className="bg-white rounded-[2.5rem] overflow-hidden border border-black/5 shadow-inner min-h-[650px]">
+                            <div onClick={(e) => e.stopPropagation()} className="bg-white rounded-[2.5rem] overflow-clip border border-black/5 shadow-inner min-h-[650px]">
                               <StylingStudio 
                                 image={image}
                                 onTryOn={handleStudioTryOn}

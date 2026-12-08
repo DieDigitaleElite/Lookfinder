@@ -142,7 +142,7 @@ export default function StylingStudio({
   };
 
   return (
-    <div className="h-full w-full bg-white overflow-y-auto overflow-x-hidden scroll-smooth font-sans text-brand-primary flex flex-col relative custom-scrollbar overscroll-contain">
+    <div className="w-full bg-white overflow-x-clip font-sans text-brand-primary flex flex-col relative">
       {/* Auto-Generation Overlay after Stripe */}
       <AnimatePresence>
         {(isAutoGeneratingFromStripe || stripeGenerationError) && (
@@ -193,7 +193,7 @@ export default function StylingStudio({
         )}
       </AnimatePresence>
 
-      <div className="flex-1 min-h-0">
+      <div className="w-full">
         <div className="max-w-4xl mx-auto px-6 py-8 md:py-12 space-y-16 pb-32">
           
           {/* Header */}
