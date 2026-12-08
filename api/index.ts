@@ -374,7 +374,7 @@ app.post("/api/create-checkout-session", async (req, res) => {
     let lineItems: any[] = [];
     let mode: "payment" | "subscription" = "payment";
     
-    if (plan === "monthly") {
+    if (plan === "monthly" || plan === "upsell") {
       mode = "subscription";
       lineItems = [{
         price_data: {
@@ -422,16 +422,18 @@ app.post("/api/create-checkout-session", async (req, res) => {
     const protocol = req.headers["x-forwarded-proto"] || "https";
     const baseUrl = process.env.APP_URL || `${protocol}://${host}`;
 
+    const normalizedPlan = plan === "upsell" ? "monthly" : (plan || "single");
+
     const session = await stripeClient.checkout.sessions.create({
       line_items: lineItems,
       mode: mode,
       allow_promotion_codes: true,
       customer_email: email || undefined,
       client_reference_id: userId,
-      subscription_data: mode === 'subscription' ? { metadata: { userId, plan: plan || 'monthly' } } : undefined,
-      success_url: `${baseUrl}/?payment=success&plan=${plan || 'single'}&uid=${userId}&session_id={CHECKOUT_SESSION_ID}`,
+      subscription_data: mode === 'subscription' ? { metadata: { userId, plan: normalizedPlan } } : undefined,
+      success_url: `${baseUrl}/?payment=success&plan=${normalizedPlan}&uid=${userId}&session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${baseUrl}/?payment=cancel`,
-      metadata: { userId, plan: plan || 'single' },
+      metadata: { userId, plan: normalizedPlan },
     });
 
     res.json({ id: session.id, url: session.url });
@@ -449,19 +451,52 @@ app.get("/api/verify-checkout-session", async (req, res) => {
     }
 
     const stripeClient = getStripe();
-    const session = await stripeClient.checkout.sessions.retrieve(sessionId);
+    const session = await stripeClient.checkout.sessions.retrieve(sessionId, {
+      expand: ['subscription']
+    });
 
-    // In Stripe: payment_status is 'paid' for successful charges.
-    // For subscriptions or trials, status may be 'complete'
-    const isPaid = session.payment_status === "paid" || session.status === "complete";
+    const expandedSub =
+      session.subscription && typeof session.subscription === 'object'
+        ? (session.subscription as Stripe.Subscription)
+        : null;
+
+    const subscriptionId =
+      expandedSub?.id ||
+      (typeof session.subscription === 'string' ? session.subscription : null);
+
+    const customerId =
+      typeof session.customer === 'string'
+        ? session.customer
+        : (session.customer as Stripe.Customer | null)?.id || null;
+
+    const currentPeriodEnd = expandedSub
+      ? ((expandedSub as any).current_period_end || (expandedSub as any).items?.data?.[0]?.current_period_end || null)
+      : null;
+
+    const subscriptionStatus = expandedSub?.status || null;
+
+    // Only verify completed sessions (prevents back-button / abandoned open sessions from unlocking access)
+    const isPaid =
+      session.status === "complete" &&
+      (session.payment_status === "paid" ||
+        session.payment_status === "no_payment_required" ||
+        subscriptionStatus === "active" ||
+        subscriptionStatus === "trialing");
+
+    const rawPlan = session.metadata?.plan || (session.subscription ? 'monthly' : 'single');
+    const normalizedPlan = rawPlan === 'upsell' ? 'monthly' : rawPlan;
 
     return res.json({
       verified: isPaid,
       status: session.status,
       payment_status: session.payment_status,
-      plan: session.metadata?.plan || (session.subscription ? 'monthly' : 'single'),
+      plan: normalizedPlan,
       userId: session.metadata?.userId || session.client_reference_id || null,
       customerEmail: session.customer_details?.email || null,
+      customerId,
+      subscriptionId,
+      currentPeriodEnd,
+      subscriptionStatus,
       sessionId: session.id,
     });
   } catch (error: any) {
@@ -516,32 +551,86 @@ app.get("/api/subscription-status/:userId", async (req, res) => {
   try {
     const { userId } = req.params;
     const email = req.query.email as string | undefined;
+    const subscriptionIdParam = req.query.subscriptionId as string | undefined;
+    const customerIdParam = req.query.customerId as string | undefined;
     const stripeClient = getStripe();
     
     let sub: Stripe.Subscription | null = null;
+    let explicitSub: Stripe.Subscription | null = null;
 
-    // 1. Search for subscriptions by metadata userId
-    try {
-      const searchResult = await stripeClient.subscriptions.search({
-        query: `metadata['userId']:'${userId}' AND (status:'active' OR status:'trialing')`,
-      });
-      if (searchResult.data.length > 0) {
-        sub = searchResult.data[0];
+    // 1. Direct lookup by known Stripe subscription ID (fastest & immune to Search indexing delay or email mismatch)
+    if (subscriptionIdParam && subscriptionIdParam.startsWith('sub_')) {
+      try {
+        const retrieved = await stripeClient.subscriptions.retrieve(subscriptionIdParam);
+        if (retrieved.status === 'active' || retrieved.status === 'trialing') {
+          sub = retrieved;
+          if (userId && sub.metadata?.userId !== userId) {
+            stripeClient.subscriptions.update(sub.id, {
+              metadata: { ...sub.metadata, userId }
+            }).catch(() => {});
+          }
+        } else {
+          explicitSub = retrieved;
+        }
+      } catch (subErr) {
+        console.warn("Direct subscription retrieve failed:", subErr);
       }
-    } catch (searchErr) {
-      console.warn("Stripe subscription search failed, falling back to list:", searchErr);
     }
 
-    // 2. Fallback: list active subscriptions and check metadata
+    // 2. Direct lookup by known Stripe customer ID
+    if (!sub && customerIdParam && customerIdParam.startsWith('cus_')) {
+      try {
+        const customerSubs = await stripeClient.subscriptions.list({
+          customer: customerIdParam,
+          status: 'all',
+          limit: 10,
+        });
+        sub = customerSubs.data.find(s => s.status === 'active' || s.status === 'trialing') || null;
+        if (!sub && !explicitSub && customerSubs.data.length > 0) {
+          explicitSub = customerSubs.data[0];
+        }
+        if (sub && userId && sub.metadata?.userId !== userId) {
+          stripeClient.subscriptions.update(sub.id, {
+            metadata: { ...sub.metadata, userId }
+          }).catch(() => {});
+        }
+      } catch (custErr) {
+        console.warn("Customer subscription lookup failed:", custErr);
+      }
+    }
+
+    // 3. Search for subscriptions by metadata userId
+    if (!sub) {
+      try {
+        const searchResult = await stripeClient.subscriptions.search({
+          query: `metadata['userId']:'${userId}' AND (status:'active' OR status:'trialing')`,
+        });
+        if (searchResult.data.length > 0) {
+          sub = searchResult.data[0];
+        }
+      } catch (searchErr) {
+        console.warn("Stripe subscription search failed, falling back to list:", searchErr);
+      }
+    }
+
+    // 4. Fallback: list active/trialing subscriptions and check metadata
     if (!sub) {
       const activeSubs = await stripeClient.subscriptions.list({
         status: 'active',
         limit: 100,
       });
       sub = activeSubs.data.find(s => s.metadata?.userId === userId) || null;
+
+      if (!sub) {
+        const trialingSubs = await stripeClient.subscriptions.list({
+          status: 'trialing',
+          limit: 50,
+        });
+        sub = trialingSubs.data.find(s => s.metadata?.userId === userId) || null;
+      }
     }
 
-    // 3. Fallback by Email: Search Stripe customers by email and check their active subscriptions
+    // 5. Fallback by Email: Search Stripe customers by email and check their active/trialing subscriptions
     if (!sub && email) {
       try {
         const customers = await stripeClient.customers.list({
@@ -552,12 +641,13 @@ app.get("/api/subscription-status/:userId", async (req, res) => {
         for (const customer of customers.data) {
           const customerSubs = await stripeClient.subscriptions.list({
             customer: customer.id,
-            status: 'active',
-            limit: 5,
+            status: 'all',
+            limit: 10,
           });
 
-          if (customerSubs.data.length > 0) {
-            sub = customerSubs.data[0];
+          const activeOrTrial = customerSubs.data.find(s => s.status === 'active' || s.status === 'trialing');
+          if (activeOrTrial) {
+            sub = activeOrTrial;
             // Link this subscription to the userId in Stripe metadata for future fast lookup
             try {
               await stripeClient.subscriptions.update(sub.id, {
@@ -570,6 +660,8 @@ app.get("/api/subscription-status/:userId", async (req, res) => {
               console.warn("Failed to update subscription metadata with userId:", updateErr);
             }
             break;
+          } else if (!explicitSub && customerSubs.data.length > 0) {
+            explicitSub = customerSubs.data[0];
           }
         }
       } catch (emailErr) {
@@ -578,18 +670,33 @@ app.get("/api/subscription-status/:userId", async (req, res) => {
     }
 
     if (!sub) {
+      const explicitEnd = explicitSub
+        ? ((explicitSub as any).current_period_end || (explicitSub as any).items?.data?.[0]?.current_period_end || null)
+        : null;
+      const verifiedInactive = Boolean(
+        explicitSub &&
+        ['canceled', 'unpaid', 'incomplete_expired'].includes(explicitSub.status) &&
+        (!explicitEnd || explicitEnd * 1000 <= Date.now())
+      );
+
       return res.json({ 
         active: false,
-        status: 'none'
+        status: explicitSub?.status || 'none',
+        verifiedInactive
       });
     }
+
+    const periodEnd = (sub as any).current_period_end || (sub as any).items?.data?.[0]?.current_period_end || null;
+    const customerId = typeof sub.customer === 'string' ? sub.customer : (sub.customer as Stripe.Customer | null)?.id || null;
+    const rawPlan = sub.metadata?.plan || 'monthly';
 
     res.json({
       active: true,
       id: sub.id,
+      customerId,
       cancel_at_period_end: sub.cancel_at_period_end,
-      current_period_end: sub.current_period_end,
-      plan: sub.metadata?.plan || 'monthly',
+      current_period_end: periodEnd,
+      plan: rawPlan === 'upsell' ? 'monthly' : rawPlan,
       status: sub.status
     });
   } catch (error: any) {
@@ -600,21 +707,27 @@ app.get("/api/subscription-status/:userId", async (req, res) => {
 
 app.post("/api/create-portal-session", async (req, res) => {
   try {
-    const { email, origin } = req.body;
+    const { email, customerId, origin } = req.body;
     const stripeClient = getStripe();
-    
-    // Find customer by email
-    const customers = await stripeClient.customers.list({
-      email: email,
-      limit: 1
-    });
 
-    if (customers.data.length === 0) {
-      return res.status(404).json({ error: "Kein Stripe-Kunde mit dieser E-Mail gefunden." });
+    let resolvedCustomerId: string | null = typeof customerId === 'string' && customerId.startsWith('cus_') ? customerId : null;
+
+    if (!resolvedCustomerId && email) {
+      const customers = await stripeClient.customers.list({
+        email: email.trim().toLowerCase(),
+        limit: 1
+      });
+      if (customers.data.length > 0) {
+        resolvedCustomerId = customers.data[0].id;
+      }
+    }
+
+    if (!resolvedCustomerId) {
+      return res.status(404).json({ error: "Kein Stripe-Kunde gefunden." });
     }
 
     const session = await stripeClient.billingPortal.sessions.create({
-      customer: customers.data[0].id,
+      customer: resolvedCustomerId,
       return_url: `${origin}/?tab=account`,
     });
 

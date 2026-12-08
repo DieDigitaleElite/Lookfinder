@@ -21,11 +21,12 @@ import {
   Trash2,
   Loader2,
   AlertTriangle,
-  CheckCircle2
+  CheckCircle2,
+  Sparkles
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { db, auth, handleFirestoreError, OperationType } from '../firebase';
-import { collection, query, getDocs, orderBy, limit, doc, updateDoc, getCountFromServer, deleteDoc, where } from 'firebase/firestore';
+import { collection, query, getDocs, orderBy, limit, doc, updateDoc, getCountFromServer, deleteDoc, where, Timestamp, serverTimestamp } from 'firebase/firestore';
 
 interface UserData {
   uid: string;
@@ -34,6 +35,7 @@ interface UserData {
   createdAt: any;
   isPremium?: boolean;
   plan?: string;
+  premiumExpiresAt?: any;
 }
 
 export default function AdminDashboard({ onClose }: { onClose: () => void }) {
@@ -51,9 +53,10 @@ export default function AdminDashboard({ onClose }: { onClose: () => void }) {
 
   const [activeTab, setActiveTab] = useState<'users' | 'tickets'>('users');
 
-  // Deletion states
+  // Deletion & upgrade states
   const [userToDelete, setUserToDelete] = useState<UserData | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [upgradingId, setUpgradingId] = useState<string | null>(null);
   const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   useEffect(() => {
@@ -273,6 +276,53 @@ export default function AdminDashboard({ onClose }: { onClose: () => void }) {
     }
   };
 
+  const handleActivateMonthlyPro = async (targetUser: UserData) => {
+    setUpgradingId(targetUser.uid);
+    try {
+      const expiresAt = new Date();
+      expiresAt.setMonth(expiresAt.getMonth() + 1);
+      const expiresAtTimestamp = Timestamp.fromDate(expiresAt);
+
+      const userDocRef = doc(db, 'users', targetUser.uid);
+      await updateDoc(userDocRef, {
+        isPremium: true,
+        plan: 'monthly',
+        premiumExpiresAt: expiresAtTimestamp,
+        premiumSince: serverTimestamp()
+      });
+
+      setUsers(prev => prev.map(u => (
+        u.uid === targetUser.uid
+          ? { ...u, isPremium: true, plan: 'monthly', premiumExpiresAt: expiresAtTimestamp }
+          : u
+      )));
+
+      if (!targetUser.isPremium) {
+        setStats(prev => {
+          const newPremium = prev.premiumUsers + 1;
+          return {
+            ...prev,
+            premiumUsers: newPremium,
+            conversionRate: prev.totalUsers > 0 ? (newPremium / prev.totalUsers) * 100 : 0
+          };
+        });
+      }
+
+      setActionMessage({
+        type: 'success',
+        text: `Monatsabo (1 Monat Pro) für ${targetUser.email || targetUser.displayName || targetUser.uid} bis ${expiresAt.toLocaleDateString('de-DE')} aktiviert.`
+      });
+    } catch (err: any) {
+      console.error("Error upgrading user to monthly pro:", err);
+      setActionMessage({
+        type: 'error',
+        text: `Fehler beim Aktivieren des Monatsabos: ${err?.message || 'Keine Berechtigung oder Netzwerkfehler'}`
+      });
+    } finally {
+      setUpgradingId(null);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-[300] bg-white flex flex-col font-sans text-brand-primary">
       {/* Header */}
@@ -433,10 +483,17 @@ export default function AdminDashboard({ onClose }: { onClose: () => void }) {
                             </td>
                             <td className="px-8 py-6">
                               {user.isPremium ? (
-                                <span className="inline-flex items-center gap-1.5 px-3 py-1 bg-[#FF9EBE]/10 text-[#FF9EBE] rounded-full text-[9px] font-black uppercase tracking-widest">
-                                  <Package size={10} />
-                                  {user.plan || 'Premium'}
-                                </span>
+                                <div className="flex flex-col items-start gap-1">
+                                  <span className="inline-flex items-center gap-1.5 px-3 py-1 bg-[#FF9EBE]/10 text-[#FF9EBE] rounded-full text-[9px] font-black uppercase tracking-widest">
+                                    <Package size={10} />
+                                    {user.plan || 'Premium'}
+                                  </span>
+                                  {user.premiumExpiresAt && (
+                                    <span className="text-[9px] font-medium text-brand-primary/40 pl-1">
+                                      bis {(typeof user.premiumExpiresAt.toDate === 'function' ? user.premiumExpiresAt.toDate() : new Date(user.premiumExpiresAt)).toLocaleDateString('de-DE')}
+                                    </span>
+                                  )}
+                                </div>
                               ) : (
                                 <span className="inline-flex items-center gap-1.5 px-3 py-1 bg-black/5 text-brand-primary/40 rounded-full text-[9px] font-black uppercase tracking-widest">
                                   Free
@@ -466,7 +523,7 @@ export default function AdminDashboard({ onClose }: { onClose: () => void }) {
                             <td className="px-8 py-6">
                               <div className="text-[10px] font-bold text-brand-primary/60 flex items-center gap-2">
                                 <Calendar size={12} />
-                                {user.createdAt?.toDate().toLocaleDateString('de-DE')}
+                                {user.createdAt?.toDate ? user.createdAt.toDate().toLocaleDateString('de-DE') : ''}
                               </div>
                             </td>
                             <td className="px-8 py-6 text-right">
@@ -475,19 +532,36 @@ export default function AdminDashboard({ onClose }: { onClose: () => void }) {
                                   Admin
                                 </span>
                               ) : (
-                                <button
-                                  onClick={() => setUserToDelete(user)}
-                                  disabled={deletingId === user.uid}
-                                  title="Nutzer und alle Daten komplett löschen"
-                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-50 text-red-600 hover:bg-red-600 hover:text-white rounded-xl text-[10px] font-black uppercase tracking-wider transition-all duration-200 border border-red-200/60 hover:border-red-600 shadow-sm disabled:opacity-50"
-                                >
-                                  {deletingId === user.uid ? (
-                                    <Loader2 size={13} className="animate-spin" />
-                                  ) : (
-                                    <Trash2 size={13} />
-                                  )}
-                                  <span>Löschen</span>
-                                </button>
+                                <div className="inline-flex items-center justify-end gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleActivateMonthlyPro(user)}
+                                    disabled={upgradingId === user.uid || deletingId === user.uid}
+                                    title="Monatsabo (1 Monat Pro) manuell ab heute aktivieren"
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#FF9EBE]/15 text-brand-primary hover:bg-[#FF9EBE] hover:text-white rounded-xl text-[10px] font-black uppercase tracking-wider transition-all duration-200 border border-[#FF9EBE]/40 hover:border-[#FF9EBE] shadow-sm disabled:opacity-50"
+                                  >
+                                    {upgradingId === user.uid ? (
+                                      <Loader2 size={13} className="animate-spin" />
+                                    ) : (
+                                      <Sparkles size={13} />
+                                    )}
+                                    <span>1M Pro</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setUserToDelete(user)}
+                                    disabled={deletingId === user.uid || upgradingId === user.uid}
+                                    title="Nutzer und alle Daten komplett löschen"
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-50 text-red-600 hover:bg-red-600 hover:text-white rounded-xl text-[10px] font-black uppercase tracking-wider transition-all duration-200 border border-red-200/60 hover:border-red-600 shadow-sm disabled:opacity-50"
+                                  >
+                                    {deletingId === user.uid ? (
+                                      <Loader2 size={13} className="animate-spin" />
+                                    ) : (
+                                      <Trash2 size={13} />
+                                    )}
+                                    <span>Löschen</span>
+                                  </button>
+                                </div>
                               )}
                             </td>
                           </tr>

@@ -129,7 +129,16 @@ export default function App() {
   const [image, setImage] = useState<string | null>(() => localStorage.getItem('frisurenai_pending_image'));
   const [hdImage, setHdImage] = useState<string | null>(() => localStorage.getItem('frisurenai_pending_hd_image'));
 
-  const [pendingPayment, setPendingPayment] = useState<{plan: string, uid: string | null, sessionId?: string | null} | null>(null);
+  const [pendingPayment, setPendingPayment] = useState<{
+    plan: string;
+    uid: string | null;
+    sessionId?: string | null;
+    subscriptionId?: string | null;
+    customerId?: string | null;
+    currentPeriodEnd?: number | null;
+  } | null>(null);
+  const pendingPaymentRef = useRef(pendingPayment);
+  pendingPaymentRef.current = pendingPayment;
   const [pendingStudioSelection, setPendingStudioSelection] = useState<{styleId: string, colorId: string, techId: string} | null>(() => {
     const saved = localStorage.getItem('frisurenai_pending_studio_selection');
     if (saved) {
@@ -519,25 +528,63 @@ export default function App() {
 
   const fetchSubscriptionStatus = async () => {
     if (!user) return;
+    if (isPaymentProcessingRef.current || pendingPaymentRef.current) return;
+    if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('payment') === 'success') return;
+
     try {
-      const emailParam = user.email ? `?email=${encodeURIComponent(user.email)}` : '';
-      const response = await fetch(`/api/subscription-status/${user.uid}${emailParam}`);
+      const params = new URLSearchParams();
+      if (user.email) params.set('email', user.email);
+      const knownSubId = userData?.stripeSubscriptionId || localStorage.getItem('frisurenai_pending_subscription_id');
+      const knownCustId = userData?.stripeCustomerId || localStorage.getItem('frisurenai_pending_customer_id');
+      if (knownSubId) params.set('subscriptionId', knownSubId);
+      if (knownCustId) params.set('customerId', knownCustId);
+
+      const queryString = params.toString() ? `?${params.toString()}` : '';
+      const response = await fetch(`/api/subscription-status/${user.uid}${queryString}`);
       if (response.ok) {
         const data = await response.json();
         setSubscriptionStatus(data);
 
         // SYNC & EXTEND: If Stripe reports an active subscription, ensure Firestore premium status and expiry date are up-to-date with Stripe's current_period_end
-        if (data.active && data.current_period_end) {
-          const stripeExpiryDate = new Date(data.current_period_end * 1000);
+        if (data.active) {
+          const normalizedPlan = (data.plan === 'upsell' ? 'monthly' : data.plan) || userPlan || 'monthly';
+          const stripeExpiryDate = data.current_period_end
+            ? new Date(data.current_period_end * 1000)
+            : (() => {
+                const d = new Date();
+                if (normalizedPlan === 'yearly') d.setFullYear(d.getFullYear() + 1);
+                else d.setMonth(d.getMonth() + 1);
+                return d;
+              })();
           console.log("Stripe active subscription verified. Period ends at:", stripeExpiryDate);
 
-          const userDocRef = doc(db, 'users', user.uid);
-          await updateDoc(userDocRef, {
+          const updatePayload: any = {
             isPremium: true,
-            plan: data.plan || userPlan || 'monthly',
+            plan: normalizedPlan,
             premiumExpiresAt: Timestamp.fromDate(stripeExpiryDate)
-          }).catch(err => console.warn("Failed to auto-extend subscription in Firestore:", err));
-        } else if (!data.active && isPremium && (userPlan === 'monthly' || userPlan === 'yearly')) {
+          };
+          if (data.id) updatePayload.stripeSubscriptionId = data.id;
+          if (data.customerId) updatePayload.stripeCustomerId = data.customerId;
+
+          setIsPremium(true);
+          setUserPlan(normalizedPlan as any);
+          setPremiumExpiresAt(Timestamp.fromDate(stripeExpiryDate));
+
+          const userDocRef = doc(db, 'users', user.uid);
+          await updateDoc(userDocRef, updatePayload).catch(err => console.warn("Failed to auto-extend subscription in Firestore:", err));
+        } else if (!data.active && isPremium && (userPlan === 'monthly' || userPlan === 'yearly' || userPlan === 'upsell')) {
+          // Never downgrade if the user is still inside their verified paid period unless Stripe explicitly confirmed cancellation/non-payment past period end
+          const rawExpiry = premiumExpiresAt || userData?.premiumExpiresAt;
+          const currentExpiryDate = rawExpiry
+            ? (typeof rawExpiry.toDate === 'function' ? rawExpiry.toDate() : new Date(rawExpiry))
+            : null;
+          const stillWithinPaidPeriod = currentExpiryDate && !isNaN(currentExpiryDate.getTime()) && new Date() < currentExpiryDate;
+
+          if (!data.verifiedInactive && stillWithinPaidPeriod) {
+            console.log("Stripe lookup returned none, preserving active paid period until:", currentExpiryDate);
+            return;
+          }
+
           console.log("Lazy Sync: Downgrading user as subscription is no longer active in Stripe");
           const userDocRef = doc(db, 'users', user.uid);
           await updateDoc(userDocRef, {
@@ -1306,23 +1353,24 @@ export default function App() {
             console.log("User profile loaded:", data);
             setUserData(data);
             
-            // If we are currently processing a payment, don't let the snapshot overwrite our local premium state
-            // unless the snapshot itself shows premium is active
-            if (isPaymentProcessingRef.current && !data.isPremium) {
-              console.log("Ignoring non-premium snapshot during payment processing");
-              return;
-            }
-
             let premiumActive = data.isPremium || false;
             if (premiumActive && data.premiumExpiresAt) {
-              const expiryDate = data.premiumExpiresAt.toDate();
-              if (new Date() > expiryDate) {
+              const expiryDate = typeof data.premiumExpiresAt.toDate === 'function'
+                ? data.premiumExpiresAt.toDate()
+                : new Date(data.premiumExpiresAt);
+              if (!isNaN(expiryDate.getTime()) && new Date() > expiryDate) {
                 premiumActive = false;
               }
             }
+
+            // If we are currently processing a payment, don't let an inactive or expired snapshot overwrite our local premium state
+            if ((isPaymentProcessingRef.current || pendingPaymentRef.current) && !premiumActive) {
+              console.log("Ignoring non-premium/expired snapshot during payment processing");
+              return;
+            }
             
             setIsPremium(premiumActive);
-            setUserPlan(data.plan || null);
+            setUserPlan(data.plan === 'upsell' ? 'monthly' : (data.plan || null));
             setStudioCredits(data.studioCredits || 0);
             studioCreditsRef.current = data.studioCredits || 0;
             setPremiumExpiresAt(data.premiumExpiresAt || null);
@@ -1401,9 +1449,13 @@ export default function App() {
       } else {
         setSavedResults([]);
         setUserPolls([]);
-        setIsPremium(false);
-        setUserPlan(null);
         setUserData(null);
+        // Preserve verified guest purchase / in-flight Stripe payment verification state
+        if (!checkInitialGuestPaid() && !isPaymentProcessingRef.current && !pendingPaymentRef.current) {
+          setIsPremium(false);
+          setUserPlan(null);
+          setPremiumExpiresAt(null);
+        }
       }
     });
 
@@ -1431,9 +1483,13 @@ export default function App() {
       localStorage.removeItem('frisurenai_pending_plan');
       localStorage.removeItem('frisurenai_pending_session_id');
       localStorage.removeItem('frisurenai_pending_uid');
+      localStorage.removeItem('frisurenai_pending_subscription_id');
+      localStorage.removeItem('frisurenai_pending_customer_id');
+      localStorage.removeItem('frisurenai_pending_period_end');
       localStorage.removeItem('frisurenai_pending_studio_selection');
       isPaymentProcessingRef.current = false;
       setIsAutoGeneratingFromStripe(false);
+      pendingPaymentRef.current = null;
       setPendingPayment(null);
 
       setAuthMessage({ 
@@ -1473,8 +1529,19 @@ export default function App() {
           .then(data => {
             if (data.verified) {
               console.log("Stripe payment confirmed & verified:", data);
-              const confirmedPlan = data.plan || urlPlan;
+              const rawPlan = data.plan || urlPlan;
+              const confirmedPlan = rawPlan === 'upsell' ? 'monthly' : rawPlan;
               const confirmedUid = data.userId || urlUid;
+              const subscriptionId = data.subscriptionId || null;
+              const customerId = data.customerId || null;
+              const currentPeriodEnd = data.currentPeriodEnd || null;
+
+              localStorage.setItem('frisurenai_pending_session_id', sessionId);
+              localStorage.setItem('frisurenai_pending_plan', confirmedPlan);
+              if (confirmedUid) localStorage.setItem('frisurenai_pending_uid', confirmedUid);
+              if (subscriptionId) localStorage.setItem('frisurenai_pending_subscription_id', subscriptionId);
+              if (customerId) localStorage.setItem('frisurenai_pending_customer_id', customerId);
+              if (currentPeriodEnd) localStorage.setItem('frisurenai_pending_period_end', String(currentPeriodEnd));
 
               // Check if auto-generating in Styling Studio
               const selectionSaved = localStorage.getItem('frisurenai_pending_studio_selection');
@@ -1490,11 +1557,31 @@ export default function App() {
 
               // Store guest paid state so post-payment registration transfers everything
               if (confirmedPlan !== 'studio-single') {
+                const expiresAt = new Date();
+                if ((confirmedPlan === 'monthly' || confirmedPlan === 'yearly') && currentPeriodEnd && currentPeriodEnd * 1000 > Date.now()) {
+                  expiresAt.setTime(currentPeriodEnd * 1000);
+                } else if (confirmedPlan === 'monthly') {
+                  expiresAt.setMonth(expiresAt.getMonth() + 1);
+                } else if (confirmedPlan === 'yearly') {
+                  expiresAt.setFullYear(expiresAt.getFullYear() + 1);
+                } else {
+                  expiresAt.setHours(expiresAt.getHours() + 24);
+                }
+
                 localStorage.setItem('frisurenai_guest_is_paid', 'true');
                 localStorage.setItem('frisurenai_guest_plan', confirmedPlan);
                 localStorage.setItem('frisurenai_guest_paid_at', Date.now().toString());
                 setIsPremium(true);
                 setUserPlan(confirmedPlan as any);
+                setPremiumExpiresAt(Timestamp.fromDate(expiresAt));
+                if (confirmedPlan === 'monthly' || confirmedPlan === 'yearly') {
+                  setSubscriptionStatus({
+                    active: true,
+                    cancel_at_period_end: false,
+                    current_period_end: Math.floor(expiresAt.getTime() / 1000),
+                    plan: confirmedPlan
+                  });
+                }
               } else {
                 localStorage.removeItem('frisurenai_guest_is_paid');
                 localStorage.setItem('frisurenai_pending_studio_credits', '1');
@@ -1525,12 +1612,26 @@ export default function App() {
               setTimeout(() => setAuthMessage(null), 6000);
 
               // Set pending payment for Firestore sync
-              setPendingPayment({ plan: confirmedPlan, uid: confirmedUid, sessionId });
+              const nextPending = {
+                plan: confirmedPlan,
+                uid: confirmedUid,
+                sessionId,
+                subscriptionId,
+                customerId,
+                currentPeriodEnd
+              };
+              pendingPaymentRef.current = nextPending;
+              setPendingPayment(nextPending);
             } else {
               console.warn("Stripe session was NOT verified as paid:", data);
               isPaymentProcessingRef.current = false;
               setIsAutoGeneratingFromStripe(false);
               localStorage.removeItem('frisurenai_pending_plan');
+              localStorage.removeItem('frisurenai_pending_session_id');
+              localStorage.removeItem('frisurenai_pending_uid');
+              localStorage.removeItem('frisurenai_pending_subscription_id');
+              localStorage.removeItem('frisurenai_pending_customer_id');
+              localStorage.removeItem('frisurenai_pending_period_end');
               localStorage.removeItem('frisurenai_pending_studio_selection');
               setAuthMessage({ 
                 type: 'error', 
@@ -1559,8 +1660,12 @@ export default function App() {
       localStorage.removeItem('frisurenai_pending_plan');
       localStorage.removeItem('frisurenai_pending_session_id');
       localStorage.removeItem('frisurenai_pending_uid');
+      localStorage.removeItem('frisurenai_pending_subscription_id');
+      localStorage.removeItem('frisurenai_pending_customer_id');
+      localStorage.removeItem('frisurenai_pending_period_end');
       isPaymentProcessingRef.current = false;
       setIsAutoGeneratingFromStripe(false);
+      pendingPaymentRef.current = null;
       setPendingPayment(null);
     }
 
@@ -1666,48 +1771,69 @@ export default function App() {
     };
 
     if (user && pendingPayment) {
-      // If we have a UID from URL, it MUST match the current user
-      // Or if no UID from URL, we assume it's for the current user
-      if (!pendingPayment.uid || user.uid === pendingPayment.uid) {
+      // Allow matching user UID, empty UID, or a guest checkout UID transitioning to a newly signed-in/registered user
+      if (!pendingPayment.uid || user.uid === pendingPayment.uid || pendingPayment.uid.startsWith('guest_')) {
         // Double-spend prevention check
         const processedSessions = userData?.processedSessions || [];
         const sessionId = pendingPayment.sessionId || localStorage.getItem('frisurenai_pending_session_id');
         
         if (sessionId && processedSessions.includes(sessionId)) {
           console.log("Stripe session has already been processed and credited:", sessionId);
+          pendingPaymentRef.current = null;
           setPendingPayment(null);
           localStorage.removeItem('frisurenai_pending_plan');
           localStorage.removeItem('frisurenai_pending_uid');
           localStorage.removeItem('frisurenai_pending_session_id');
+          localStorage.removeItem('frisurenai_pending_subscription_id');
+          localStorage.removeItem('frisurenai_pending_customer_id');
+          localStorage.removeItem('frisurenai_pending_period_end');
+          localStorage.removeItem('frisurenai_guest_is_paid');
+          localStorage.removeItem('frisurenai_guest_plan');
+          localStorage.removeItem('frisurenai_guest_paid_at');
           isPaymentProcessingRef.current = false;
           window.history.replaceState({}, document.title, window.location.pathname);
           return;
         }
 
-        console.log("Updating Firestore for pending payment for user:", user.uid, "Plan:", pendingPayment.plan);
+        const normalizedPlan = pendingPayment.plan === 'upsell' ? 'monthly' : pendingPayment.plan;
+        console.log("Updating Firestore for pending payment for user:", user.uid, "Plan:", normalizedPlan);
         const userDocRef = doc(db, 'users', user.uid);
         
         const expiresAt = new Date();
-        if (pendingPayment.plan === 'single') {
+        if (normalizedPlan === 'single') {
           expiresAt.setHours(expiresAt.getHours() + 24); // 24h Tagespass
-        } else if (pendingPayment.plan === 'monthly' || pendingPayment.plan === 'upsell') {
-          expiresAt.setMonth(expiresAt.getMonth() + 1);
-        } else if (pendingPayment.plan === 'yearly') {
-          expiresAt.setFullYear(expiresAt.getFullYear() + 1);
+        } else if (normalizedPlan === 'monthly') {
+          if (pendingPayment.currentPeriodEnd && pendingPayment.currentPeriodEnd * 1000 > Date.now()) {
+            expiresAt.setTime(pendingPayment.currentPeriodEnd * 1000);
+          } else {
+            expiresAt.setMonth(expiresAt.getMonth() + 1);
+          }
+        } else if (normalizedPlan === 'yearly') {
+          if (pendingPayment.currentPeriodEnd && pendingPayment.currentPeriodEnd * 1000 > Date.now()) {
+            expiresAt.setTime(pendingPayment.currentPeriodEnd * 1000);
+          } else {
+            expiresAt.setFullYear(expiresAt.getFullYear() + 1);
+          }
         }
         
         const updateData: any = { 
-          plan: pendingPayment.plan === 'upsell' ? 'monthly' : pendingPayment.plan,
+          uid: user.uid,
+          plan: normalizedPlan,
           premiumSince: serverTimestamp()
         };
 
-        if (pendingPayment.plan !== 'studio-single') {
+        const subIdToSave = pendingPayment.subscriptionId || localStorage.getItem('frisurenai_pending_subscription_id');
+        const custIdToSave = pendingPayment.customerId || localStorage.getItem('frisurenai_pending_customer_id');
+        if (subIdToSave) updateData.stripeSubscriptionId = subIdToSave;
+        if (custIdToSave) updateData.stripeCustomerId = custIdToSave;
+
+        if (normalizedPlan !== 'studio-single') {
           updateData.isPremium = true;
           setIsPremium(true);
-          setUserPlan(pendingPayment.plan === 'upsell' ? 'monthly' : pendingPayment.plan as any);
+          setUserPlan(normalizedPlan as any);
         }
 
-        if (pendingPayment.plan === 'studio-single') {
+        if (normalizedPlan === 'studio-single') {
           updateData.studioCredits = increment(1);
           setStudioCredits(prev => {
             const next = prev + 1;
@@ -1718,9 +1844,17 @@ export default function App() {
           localStorage.removeItem('frisurenai_guest_is_paid');
         }
         
-        if (pendingPayment.plan === 'single' || pendingPayment.plan === 'monthly' || pendingPayment.plan === 'yearly' || pendingPayment.plan === 'upsell') {
+        if (normalizedPlan === 'single' || normalizedPlan === 'monthly' || normalizedPlan === 'yearly') {
           updateData.premiumExpiresAt = Timestamp.fromDate(expiresAt);
           setPremiumExpiresAt(Timestamp.fromDate(expiresAt));
+          if (normalizedPlan === 'monthly' || normalizedPlan === 'yearly') {
+            setSubscriptionStatus({
+              active: true,
+              cancel_at_period_end: false,
+              current_period_end: Math.floor(expiresAt.getTime() / 1000),
+              plan: normalizedPlan
+            });
+          }
         }
 
         if (sessionId) {
@@ -1732,6 +1866,16 @@ export default function App() {
         .then(() => {
           console.log("Premium status successfully updated in Firestore for user:", user.uid);
           
+          localStorage.removeItem('frisurenai_guest_is_paid');
+          localStorage.removeItem('frisurenai_guest_plan');
+          localStorage.removeItem('frisurenai_guest_paid_at');
+          localStorage.removeItem('frisurenai_pending_plan');
+          localStorage.removeItem('frisurenai_pending_uid');
+          localStorage.removeItem('frisurenai_pending_session_id');
+          localStorage.removeItem('frisurenai_pending_subscription_id');
+          localStorage.removeItem('frisurenai_pending_customer_id');
+          localStorage.removeItem('frisurenai_pending_period_end');
+
           // Keep isPaymentProcessingRef true for a bit longer to ensure snapshot doesn't revert
           setTimeout(() => {
             isPaymentProcessingRef.current = false;
@@ -1740,7 +1884,7 @@ export default function App() {
           runAutoStudioGeneration(user.uid);
 
           // Trigger Upsell Modal if it was a single unlock
-          if (pendingPayment.plan === 'single' || pendingPayment.plan === 'studio-single') {
+          if (normalizedPlan === 'single' || normalizedPlan === 'studio-single') {
             setTimeout(() => {
               setShowUpsellModal(true);
             }, 90000);
@@ -1749,6 +1893,7 @@ export default function App() {
           setAuthMessage({ type: 'success', text: "Zahlung erfolgreich! Dein Zugang wurde aktiviert! ✨" });
           setTimeout(() => setAuthMessage(null), 6000);
           
+          pendingPaymentRef.current = null;
           setPendingPayment(null);
           
           // Clean up URL
@@ -1756,16 +1901,20 @@ export default function App() {
         })
         .catch(err => {
           console.error("Failed to update premium status in Firestore", err);
+          isPaymentProcessingRef.current = false;
         });
       } else {
         console.warn("Payment UID mismatch. URL UID:", pendingPayment.uid, "Current User UID:", user.uid);
+        isPaymentProcessingRef.current = false;
         setIsAutoGeneratingFromStripe(false);
+        pendingPaymentRef.current = null;
         setPendingPayment(null);
         localStorage.removeItem('frisurenai_pending_studio_selection');
       }
     } else if (!user && pendingPayment) {
-      console.log("Processing guest payment return. Plan:", pendingPayment.plan);
-      if (pendingPayment.plan === 'studio-single') {
+      const normalizedPlan = pendingPayment.plan === 'upsell' ? 'monthly' : pendingPayment.plan;
+      console.log("Processing guest payment return. Plan:", normalizedPlan);
+      if (normalizedPlan === 'studio-single') {
         setStudioCredits(prev => Math.max(prev, 1));
         studioCreditsRef.current = Math.max(studioCreditsRef.current, 1);
         localStorage.setItem('frisurenai_pending_studio_credits', '1');
@@ -1782,20 +1931,43 @@ export default function App() {
         runAutoStudioGeneration();
       } else {
         const now = Date.now();
+        const expiresAt = new Date(now);
+        if ((normalizedPlan === 'monthly' || normalizedPlan === 'yearly') && pendingPayment.currentPeriodEnd && pendingPayment.currentPeriodEnd * 1000 > now) {
+          expiresAt.setTime(pendingPayment.currentPeriodEnd * 1000);
+        } else if (normalizedPlan === 'monthly') {
+          expiresAt.setMonth(expiresAt.getMonth() + 1);
+        } else if (normalizedPlan === 'yearly') {
+          expiresAt.setFullYear(expiresAt.getFullYear() + 1);
+        } else {
+          expiresAt.setHours(expiresAt.getHours() + 24);
+        }
+
         localStorage.setItem('frisurenai_guest_is_paid', 'true');
-        localStorage.setItem('frisurenai_guest_plan', pendingPayment.plan);
+        localStorage.setItem('frisurenai_guest_plan', normalizedPlan);
         localStorage.setItem('frisurenai_guest_paid_at', now.toString());
         setIsPremium(true);
-        setUserPlan(pendingPayment.plan as any);
+        setUserPlan(normalizedPlan as any);
+        setPremiumExpiresAt(Timestamp.fromDate(expiresAt));
         
-        setAuthMessage({ type: 'success', text: "Zahlung erfolgreich! Deine 8 zusätzlichen Styles wurden freigeschaltet." });
+        const guestSuccessMsg =
+          normalizedPlan === 'monthly'
+            ? "Willkommen bei Frisuren.ai Pro! Dein Monatsabo ist jetzt 1 Monat lang aktiv. ✨"
+            : normalizedPlan === 'yearly'
+              ? "Willkommen bei Frisuren.ai Pro! Dein Jahresabo ist jetzt aktiv. ✨"
+              : "Zahlung erfolgreich! Deine 8 zusätzlichen Styles wurden freigeschaltet.";
+        setAuthMessage({ type: 'success', text: guestSuccessMsg });
         setTimeout(() => setAuthMessage(null), 6000);
+
+        if (pendingStudioSelection || localStorage.getItem('frisurenai_pending_studio_selection')) {
+          runAutoStudioGeneration();
+        }
       }
       
       setTimeout(() => {
         isPaymentProcessingRef.current = false;
       }, 5000);
 
+      pendingPaymentRef.current = null;
       setPendingPayment(null);
       window.history.replaceState({}, document.title, window.location.pathname);
     }
@@ -2060,15 +2232,27 @@ export default function App() {
 
     // Transfer guest paid status or active paid status to Firestore user profile
     const isGuestPaid = checkGuestPaidActive();
-    const guestPlan = localStorage.getItem('frisurenai_guest_plan') || userPlan || 'single';
+    const rawGuestPlan = localStorage.getItem('frisurenai_guest_plan') || userPlan || 'single';
+    const guestPlan = rawGuestPlan === 'upsell' ? 'monthly' : rawGuestPlan;
     const guestPaidAtStr = localStorage.getItem('frisurenai_guest_paid_at');
     const guestPaidAt = guestPaidAtStr ? parseInt(guestPaidAtStr, 10) : Date.now();
+    const pendingPeriodEndStr = localStorage.getItem('frisurenai_pending_period_end');
+    const pendingPeriodEnd = pendingPeriodEndStr ? parseInt(pendingPeriodEndStr, 10) : null;
+    const pendingSubId = localStorage.getItem('frisurenai_pending_subscription_id');
+    const pendingCustId = localStorage.getItem('frisurenai_pending_customer_id');
+    const pendingSessId = localStorage.getItem('frisurenai_pending_session_id');
+
+    if (pendingSubId) userProfileData.stripeSubscriptionId = pendingSubId;
+    if (pendingCustId) userProfileData.stripeCustomerId = pendingCustId;
+    if (pendingSessId) userProfileData.processedSessions = arrayUnion(pendingSessId);
 
     if (isGuestPaid || isPremium) {
       const expiresAtDate = new Date(guestPaidAt);
-      if (guestPlan === 'single') {
+      if ((guestPlan === 'monthly' || guestPlan === 'yearly') && pendingPeriodEnd && !isNaN(pendingPeriodEnd) && pendingPeriodEnd * 1000 > Date.now()) {
+        expiresAtDate.setTime(pendingPeriodEnd * 1000);
+      } else if (guestPlan === 'single') {
         expiresAtDate.setHours(expiresAtDate.getHours() + 24); // 24h Tagespass
-      } else if (guestPlan === 'monthly' || guestPlan === 'upsell') {
+      } else if (guestPlan === 'monthly') {
         expiresAtDate.setMonth(expiresAtDate.getMonth() + 1);
       } else if (guestPlan === 'yearly') {
         expiresAtDate.setFullYear(expiresAtDate.getFullYear() + 1);
@@ -2076,14 +2260,22 @@ export default function App() {
 
       if (new Date() < expiresAtDate) {
         userProfileData.isPremium = true;
-        userProfileData.plan = guestPlan === 'upsell' ? 'monthly' : guestPlan;
+        userProfileData.plan = guestPlan;
         userProfileData.premiumExpiresAt = Timestamp.fromDate(expiresAtDate);
         userProfileData.premiumSince = Timestamp.fromDate(new Date(guestPaidAt));
 
         // Update local state immediately so snapshot listener won't flicker
         setIsPremium(true);
-        setUserPlan(guestPlan === 'upsell' ? 'monthly' : guestPlan as any);
+        setUserPlan(guestPlan as any);
         setPremiumExpiresAt(Timestamp.fromDate(expiresAtDate));
+        if (guestPlan === 'monthly' || guestPlan === 'yearly') {
+          setSubscriptionStatus({
+            active: true,
+            cancel_at_period_end: false,
+            current_period_end: Math.floor(expiresAtDate.getTime() / 1000),
+            plan: guestPlan
+          });
+        }
       }
     }
 
@@ -2096,7 +2288,20 @@ export default function App() {
     }
 
     // Await user profile write
-    await setDoc(userRef, userProfileData, { merge: true }).catch(err => {
+    await setDoc(userRef, userProfileData, { merge: true }).then(() => {
+      if (isGuestPaid) {
+        localStorage.removeItem('frisurenai_guest_is_paid');
+        localStorage.removeItem('frisurenai_guest_plan');
+        localStorage.removeItem('frisurenai_guest_paid_at');
+        localStorage.removeItem('frisurenai_pending_session_id');
+        localStorage.removeItem('frisurenai_pending_subscription_id');
+        localStorage.removeItem('frisurenai_pending_customer_id');
+        localStorage.removeItem('frisurenai_pending_period_end');
+      }
+      if (guestStudioCredits) {
+        localStorage.removeItem('frisurenai_pending_studio_credits');
+      }
+    }).catch(err => {
       console.error("[Sync] User profile setDoc failed:", err);
     });
 
@@ -2166,7 +2371,7 @@ export default function App() {
 
   // Redirect to Gallery ('gallery') after registration if results exist and not checking out
   useEffect(() => {
-    if (user && !pendingCheckoutPlan && !isSyncingCheckoutRef.current) {
+    if (user && !pendingCheckoutPlan && !isSyncingCheckoutRef.current && !isPaymentProcessingRef.current && !isAutoGeneratingFromStripe && !pendingPayment && !pendingStudioSelection) {
       if (results.length > 0) {
         if (dashboardTab !== 'gallery') {
           setDashboardTab('gallery');
@@ -2436,7 +2641,7 @@ export default function App() {
   };
 
   const handleManageSubscription = async () => {
-    if (!user?.email) return;
+    if (!user?.email && !userData?.stripeCustomerId) return;
     
     setIsCheckingOut(true);
     try {
@@ -2444,7 +2649,8 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ 
-          email: user.email,
+          email: user?.email,
+          customerId: userData?.stripeCustomerId,
           origin: window.location.origin
         }),
       });
@@ -2465,21 +2671,32 @@ export default function App() {
 
   const handleLogout = async () => {
     try {
+      // Clear localStorage of any potentially stale Pro/guest data BEFORE signOut
+      localStorage.removeItem('frisurenai_guest_is_paid');
+      localStorage.removeItem('frisurenai_guest_plan');
+      localStorage.removeItem('frisurenai_guest_paid_at');
+      localStorage.removeItem('frisurenai_pending_plan');
+      localStorage.removeItem('frisurenai_pending_session_id');
+      localStorage.removeItem('frisurenai_pending_subscription_id');
+      localStorage.removeItem('frisurenai_pending_customer_id');
+      localStorage.removeItem('frisurenai_pending_period_end');
+      localStorage.removeItem('frisurenai_pending_studio_credits');
+      localStorage.removeItem('frisurenai_pending_results');
+      localStorage.removeItem('frisurenai_pending_selected_result');
+      localStorage.removeItem('frisurenai_pending_custom_results');
+      localStorage.removeItem('frisurenai_pending_image');
+      localStorage.removeItem('frisurenai_pending_hd_image');
+      localStorage.removeItem('frisurenai_pending_mime_type');
+      localStorage.removeItem('frisurenai_pending_uid');
+
       await signOut(auth);
       setShowGallery(false);
       setDashboardTab('overview');
       setIsPremium(false);
       setUserPlan(null);
+      setPremiumExpiresAt(null);
+      setSubscriptionStatus(null);
       setUserData(null);
-      
-      // Clear localStorage of any potentially stale Pro data
-      localStorage.removeItem('frisurenai_pending_plan');
-      localStorage.removeItem('frisurenai_pending_results');
-      localStorage.removeItem('frisurenai_pending_selected_result');
-      localStorage.removeItem('frisurenai_pending_custom_results');
-      localStorage.removeItem('frisurenai_pending_image');
-      localStorage.removeItem('frisurenai_pending_mime_type');
-      localStorage.removeItem('frisurenai_pending_uid');
       
       reset();
     } catch (err) {
@@ -4516,14 +4733,26 @@ WICHTIGSTE GEBOTE FÜR DIE ERSTELLUNG:
                            )}
                         </div>
 
-                        {isPremium && premiumExpiresAt ? (
+                        {isPremium ? (
                           <div className="space-y-4">
                             <p className="text-xs font-bold opacity-60 flex items-center gap-2">
                               <Clock size={14} />
                               {(() => {
-                                const expiryDate = premiumExpiresAt.toDate();
+                                const expiryDate = premiumExpiresAt
+                                  ? (typeof premiumExpiresAt.toDate === 'function' ? premiumExpiresAt.toDate() : new Date(premiumExpiresAt))
+                                  : null;
+                                if (!expiryDate || isNaN(expiryDate.getTime())) {
+                                  return userPlan === 'yearly'
+                                    ? 'Jahresabo aktiv'
+                                    : userPlan === 'single'
+                                      ? '24h Tagespass aktiv'
+                                      : 'Monatsabo aktiv (1 Monat Zugang)';
+                                }
                                 const now = new Date();
-                                const diffDays = Math.ceil((expiryDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
+                                const diffDays = Math.max(1, Math.ceil((expiryDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24)));
+                                if (userPlan === 'single') {
+                                  return `Tagespass gültig bis ${expiryDate.toLocaleDateString('de-DE')}`;
+                                }
                                 return subscriptionStatus?.cancel_at_period_end 
                                   ? `Gekündigt zum ${expiryDate.toLocaleDateString('de-DE')}`
                                   : `Nächste Abrechnung am ${expiryDate.toLocaleDateString('de-DE')} (in ${diffDays} Tagen)`;
@@ -4538,7 +4767,7 @@ WICHTIGSTE GEBOTE FÜR DIE ERSTELLUNG:
                               </div>
                             )}
 
-                            {isPremium && !userPlan?.includes('single') && (
+                            {!userPlan?.includes('single') && (
                               <button 
                                 onClick={handleManageSubscription}
                                 disabled={isCheckingOut}
